@@ -1,0 +1,342 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/example/clicker app/src/main/res/xml
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "AutoClicker"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.example.clicker'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.clicker'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Auto Clicker">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".ClickService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/service" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/xml/service.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:canRequestFilterKeyEvents="true"
+              android:accessibilityFlags="flagRequestFilterKeyEvents" />
+          EOF
+
+          cat > app/src/main/java/com/example/clicker/MainActivity.kt <<'EOF'
+          package com.example.clicker
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val info = TextView(this).apply {
+                      text = "فعّل خدمة Auto Clicker من إعدادات Accessibility.\nالخدمة كتستعمل غير للضغط على الشاشة."
+                      textSize = 18f
+                      gravity = Gravity.CENTER
+                  }
+                  fun button(title: String, action: () -> Unit) = Button(this).apply {
+                      text = title
+                      setOnClickListener { action() }
+                  }
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(48, 48, 48, 48)
+                      addView(info)
+                      addView(button("▶ تشغيل") {
+                          val service = ClickService.instance
+                          if (service != null) service.show()
+                          else startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      })
+                      addView(button("■ إيقاف") { ClickService.instance?.hide() })
+                      addView(button("فتح الإعدادات") {
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      })
+                  })
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/clicker/ClickService.kt <<'EOF'
+          package com.example.clicker
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Color
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.KeyEvent
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class ClickService : AccessibilityService() {
+              private val handler = Handler(Looper.getMainLooper())
+              private lateinit var wm: WindowManager
+              private var panel: View? = null
+              private var target: View? = null
+              private lateinit var targetParams: WindowManager.LayoutParams
+              private lateinit var playButton: Button
+              private var interval = 500L
+              private var running = false
+
+              companion object {
+                  var instance: ClickService? = null
+              }
+
+              private val speeds = longArrayOf(1, 5, 10, 20, 50, 100, 200, 300, 500, 1000, 2000, 5000)
+
+              private val clickTask: Runnable = object : Runnable {
+                  override fun run() {
+                      val view = target ?: return
+                      if (!running) return
+                      val pos = IntArray(2)
+                      view.getLocationOnScreen(pos)
+                      val path = Path().apply {
+                          moveTo(pos[0] + view.width / 2f, pos[1] + view.height / 2f)
+                      }
+                      val gesture = GestureDescription.Builder()
+                          .addStroke(GestureDescription.StrokeDescription(path, 0, 1))
+                          .build()
+                      // the next tap is scheduled only after this one has finished
+                      if (!dispatchGesture(gesture, callback, null)) schedule()
+                  }
+              }
+
+              private val callback: GestureResultCallback = object : GestureResultCallback() {
+                  override fun onCompleted(gestureDescription: GestureDescription?) = schedule()
+                  override fun onCancelled(gestureDescription: GestureDescription?) = schedule()
+              }
+
+              private fun schedule() {
+                  handler.removeCallbacks(clickTask)
+                  if (running) handler.postDelayed(clickTask, interval)
+              }
+
+              private fun params(x: Int, y: Int) = WindowManager.LayoutParams(
+                  WindowManager.LayoutParams.WRAP_CONTENT,
+                  WindowManager.LayoutParams.WRAP_CONTENT,
+                  WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                  PixelFormat.TRANSLUCENT
+              ).also {
+                  it.gravity = Gravity.TOP or Gravity.START
+                  it.x = x
+                  it.y = y
+              }
+
+              override fun onServiceConnected() {
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  instance = this
+              }
+
+              fun show() {
+                  if (panel != null) return
+                  showTarget()
+                  showPanel()
+              }
+
+              fun hide() {
+                  running = false
+                  handler.removeCallbacks(clickTask)
+                  panel?.let { wm.removeView(it) }
+                  target?.let { wm.removeView(it) }
+                  panel = null
+                  target = null
+              }
+
+              override fun onKeyEvent(event: KeyEvent): Boolean {
+                  if (running && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+                      if (event.action == KeyEvent.ACTION_DOWN) toggle()
+                      return true
+                  }
+                  return false
+              }
+
+              private fun showTarget() {
+                  val size = (56 * resources.displayMetrics.density).toInt()
+                  val view = TextView(this).apply {
+                      text = "+"
+                      textSize = 24f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.WHITE)
+                      width = size
+                      height = size
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(0x99FF0000.toInt())
+                      }
+                  }
+                  targetParams = params(400, 800)
+                  var startX = 0
+                  var startY = 0
+                  var downX = 0f
+                  var downY = 0f
+                  view.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              startX = targetParams.x
+                              startY = targetParams.y
+                              downX = e.rawX
+                              downY = e.rawY
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              targetParams.x = startX + (e.rawX - downX).toInt()
+                              targetParams.y = startY + (e.rawY - downY).toInt()
+                              wm.updateViewLayout(view, targetParams)
+                          }
+                      }
+                      true
+                  }
+                  wm.addView(view, targetParams)
+                  target = view
+              }
+
+              private fun showPanel() {
+                  val label = TextView(this).apply {
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                      text = "$interval ms"
+                  }
+                  fun button(title: String, action: () -> Unit) = Button(this).apply {
+                      text = title
+                      setOnClickListener { action() }
+                  }
+                  fun setSpeed(step: Int) {
+                      val i = speeds.indexOfFirst { it == interval }
+                      interval = speeds[(i + step).coerceIn(0, speeds.size - 1)]
+                      label.text = "$interval ms"
+                  }
+                  playButton = button("▶") { toggle() }
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(0xCC222222.toInt())
+                      addView(playButton)
+                      addView(button("أسرع") { setSpeed(-1) })
+                      addView(label)
+                      addView(button("أبطأ") { setSpeed(1) })
+                      addView(button("⚡ قصوى") { setSpeed(-speeds.size) })
+                      addView(button("✕") { hide() })
+                  }
+                  wm.addView(layout, params(0, 300))
+                  panel = layout
+              }
+
+              private fun toggle() {
+                  running = !running
+                  playButton.text = if (running) "⏸" else "▶"
+                  val view = target ?: return
+                  // while clicking, the circle must let taps pass through
+                  targetParams.flags = if (running)
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                  else WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                  wm.updateViewLayout(view, targetParams)
+                  handler.removeCallbacks(clickTask)
+                  if (running) handler.postDelayed(clickTask, 300)
+              }
+
+              override fun onDestroy() {
+                  hide()
+                  instance = null
+                  super.onDestroy()
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+          }
+          EOF
+
+      - name: Build
+        run: gradle assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoClicker-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
