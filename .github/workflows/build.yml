@@ -366,11 +366,11 @@ jobs:
                   }
                   fun button(title: String, color: Int, action: () -> Unit) = TextView(this).apply {
                       text = title
-                      textSize = 22f
+                      textSize = 18f
                       gravity = Gravity.CENTER
                       setTextColor(color)
                       width = dp(48)
-                      height = dp(44)
+                      height = dp(32)
                       setOnClickListener { action() }
                       layout.addView(this)
                   }
