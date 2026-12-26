@@ -105,7 +105,7 @@ jobs:
           class MainActivity : Activity() {
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  val text = TextView(this).apply {
+                  val info = TextView(this).apply {
                       text = "فعّل خدمة Auto Clicker من إعدادات Accessibility.\nالخدمة كتستعمل غير للضغط على الشاشة."
                       textSize = 18f
                       gravity = Gravity.CENTER
